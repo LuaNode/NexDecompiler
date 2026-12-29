@@ -14791,19 +14791,21 @@ local function TryInline(Block, Status, Index, Other, Str, Reg)
 		local RegsE = ReadsOf(Str)
 		for Key = Index + 1, Other - 1 do
 			local Sk = Status[Key]
-			if StmtDefsAny(Sk, RegsE) then
-				return false
-			end
-			if Sk.k == "close" then
-				for Z = 1, #RegsE do
-					if RegsE[Z] >= Sk.a then
+			if Sk then
+				if StmtDefsAny(Sk, RegsE) then
+					return false
+				end
+				if Sk.k == "close" then
+					for Z = 1, #RegsE do
+						if RegsE[Z] >= Sk.a then
+							return false
+						end
+					end
+				else
+					local Rdk, Wrk = EffOf(Sk)
+					if not EffCommute(RdE, WrE, Rdk, Wrk) then
 						return false
 					end
-				end
-			else
-				local Rdk, Wrk = EffOf(Sk)
-				if not EffCommute(RdE, WrE, Rdk, Wrk) then
-					return false
 				end
 			end
 		end
@@ -14814,14 +14816,14 @@ local function TryInline(Block, Status, Index, Other, Str, Reg)
 end
 
 local InlineBlock
-local Runr, Bnd = ctablecreate(300), ctablecreate(300)
+local Runr, Bnd, Lastu = ctablecreate(300), ctablecreate(300), ctablecreate(300)
 local RLo, RHi = 1, 0
 local Failed = {}
 local FailedList, FailedN = {}, 0
 
-local function PushStmt(Str)
+local function PushStmt(Str, Pos)
 	local Key = Str.k
-	local RunR, Bnd2 = Runr, Bnd
+	local RunR, Bnd2, LastU = Runr, Bnd, Lastu
 	if Key == "def" then
 		local Index = Str.dst + 1
 		RunR[Index] = 0
@@ -14875,6 +14877,7 @@ local function PushStmt(Str)
 	for Tail = 1, #Rd do
 		local Index = Rd[Tail] + 1
 		RunR[Index] = (RunR[Index] or 0) + 1
+		LastU[Index] = Pos
 		if Index < RLo then
 			RLo = Index
 		end
@@ -14884,8 +14887,8 @@ local function PushStmt(Str)
 	end
 end
 
-local function PushTerm(Tag)
-	local RunR, Bnd2 = Runr, Bnd
+local function PushTerm(Tag, Pos)
+	local RunR, Bnd2, LastU = Runr, Bnd, Lastu
 	local Ds = TermDefs(Tag)
 	if Ds then
 		for Tail = 1, #Ds do
@@ -14904,6 +14907,7 @@ local function PushTerm(Tag)
 	for Tail = 1, #Rd do
 		local Index = Rd[Tail] + 1
 		RunR[Index] = (RunR[Index] or 0) + 1
+		LastU[Index] = Pos
 		if Index < RLo then
 			RLo = Index
 		end
@@ -14913,12 +14917,13 @@ local function PushTerm(Tag)
 	end
 end
 
-local function MoveReads(Str, Gone)
-	local RunR = Runr
+local function MoveReads(Str, Gone, UseIdx)
+	local RunR, LastU = Runr, Lastu
 	local Rd = ReadsOf(Str)
 	for Tail = 1, #Rd do
 		local Index = Rd[Tail] + 1
 		RunR[Index] = (RunR[Index] or 0) + 1
+		LastU[Index] = UseIdx
 		if Index < RLo then
 			RLo = Index
 		end
@@ -14947,21 +14952,24 @@ function InlineBlock(Block)
 	end
 	FailedN = 0
 	if RHi - RLo > 4096 then
-		Runr, Bnd = {}, {}
+		Runr, Bnd, Lastu = {}, {}, {}
 	else
 		for Index = RLo, RHi do
 			Runr[Index] = nil
 			Bnd[Index] = nil
+			Lastu[Index] = nil
 		end
 	end
 	RLo, RHi = 1000000, -1
-	local RunR, Bnd2 = Runr, Bnd
+	local RunR, Bnd2, LastU = Runr, Bnd, Lastu
 	local RefOpen = Cur.refOpen
 
+	local NS = #Status
 	local Term = Block.term
-	PushTerm(Term)
+	PushTerm(Term, NS + 1)
 
-	local Index = #Status
+	local Removed = false
+	local Index = NS
 	while Index >= 1 do
 		local Str = Status[Index]
 		local Kept = true
@@ -14986,29 +14994,12 @@ function InlineBlock(Block)
 					local DeadAfter = Bnd2[Reg + 1] or not LiveOutHas(Block, Reg)
 					if DeadAfter then
 						if Count == 1 then
-							local NS = #Status
-							local UseIdx = nil
-							for Other = Index + 1, NS + 1 do
-								local Rd
-								if Other <= NS then
-									Rd = ReadsOf(Status[Other])
-								else
-									Rd = TermReadsCached(Term)
-								end
-								for Tail = 1, #Rd do
-									if Rd[Tail] == Reg then
-										UseIdx = Other
-										break
-									end
-								end
-								if UseIdx then
-									break
-								end
-							end
+							local UseIdx = LastU[Reg + 1]
 							local Tgt = UseIdx <= NS and Status[UseIdx] or nil
 							if TryInline(Block, Status, Index, UseIdx, Str, Reg) then
-								MoveReads(Str, Reg)
-								ctableremove(Status, Index)
+								MoveReads(Str, Reg, UseIdx)
+								Status[Index] = false
+								Removed = true
 								Kept = false
 								Changed = true
 								if Tgt and Failed[Tgt] then
@@ -15023,7 +15014,8 @@ function InlineBlock(Block)
 							if not (Expr.t == "Closure" and Expr.proto ~= nil and IsIdent(Expr.proto.Source or "")) then
 								local RdE, WrE = EffOf(Str)
 								if not RdE and not WrE then
-									ctableremove(Status, Index)
+									Status[Index] = false
+									Removed = true
 									Kept = false
 									Changed = true
 									LiveDirty = true
@@ -15039,93 +15031,14 @@ function InlineBlock(Block)
 		elseif Sk == "ncdef" and not IsRefLive(Str.fnReg, Str.pc) and not IsRefLive(Str.selfReg, Str.pc) then
 			local RegA, A1 = Str.fnReg, Str.selfReg
 			local CntF, CntS = RunR[RegA + 1] or 0, RunR[A1 + 1] or 0
-			local UseIdx = nil
-			if CntF == 1 and CntS == 1 then
-				local RF, RS = false, false
-				for Other = Index + 1, #Status + 1 do
-					local Rdset, Sj
-					if Other <= #Status then
-						Sj = Status[Other]
-						Rdset = ReadsOf(Sj)
-					else
-						Rdset = TermReadsCached(Term)
-					end
-					local HitF, HitS = false, false
-					for Tail = 1, #Rdset do
-						local Node = Rdset[Tail]
-						if Node == RegA then
-							HitF = true
-						elseif Node == A1 then
-							HitS = true
-						end
-					end
-					if (not RF and HitF) or (not RS and HitS) then
-						UseIdx = Other
-						break
-					end
-					if Sj then
-						local Kj = Sj.k
-						if Kj == "def" then
-							local Data = Sj.dst
-							if Data == RegA then
-								RF = true
-							end
-							if Data == A1 then
-								RS = true
-							end
-						elseif Kj == "mdef" then
-							local Ds = Sj.dsts
-							for Tail = 1, #Ds do
-								if Ds[Tail] == RegA then
-									RF = true
-								end
-								if Ds[Tail] == A1 then
-									RS = true
-								end
-							end
-						elseif Kj == "ncdef" then
-							local Func = Sj.fnReg
-							if Func ~= nil then
-								if Func == RegA then
-									RF = true
-								end
-								if Func == A1 then
-									RS = true
-								end
-								local Sr = Sj.selfReg
-								if Sr ~= nil then
-									if Sr == RegA then
-										RF = true
-									end
-									if Sr == A1 then
-										RS = true
-									end
-								end
-							end
-						end
-					else
-						local Ds = TermDefs(Term)
-						if Ds then
-							for Tail = 1, #Ds do
-								if Ds[Tail] == RegA then
-									RF = true
-								end
-								if Ds[Tail] == A1 then
-									RS = true
-								end
-							end
-						end
-					end
-				end
-			end
-			local Fusable = CntF == 1
-				and CntS == 1
-				and UseIdx
+			local UseF = CntF == 1 and LastU[RegA + 1] or nil
+			local UseIdx = (UseF ~= nil and CntS == 1 and UseF == LastU[A1 + 1]) and UseF or nil
+			local Fusable = UseIdx ~= nil
 				and (Bnd2[RegA + 1] or not LiveOutHas(Block, RegA))
 				and (Bnd2[A1 + 1] or not LiveOutHas(Block, A1))
 			local Fused = false
 			if Fusable then
-				local IsTerm = UseIdx > #Status
+				local IsTerm = UseIdx > NS
 				local Target = IsTerm and Term or Status[UseIdx]
 				local Lc, _, Ln, Lrd, Lwr, Ldepth = LocateUse(Target, IsTerm, RegA)
 				if Lc ~= nil and not Ln.noinline and Lc.f == Ln and Lc.t == "Call" then
@@ -15145,12 +15058,14 @@ function InlineBlock(Block)
 								local RegsE = ReadsOf(Str)
 								for Key = Index + 1, UseIdx - 1 do
 									local Sk2 = Status[Key]
-									if StmtDefsAny(Sk2, RegsE) then
-										Okk = false
-									end
-									local Rdk, Wrk = EffOf(Sk2)
-									if not EffCommute(RdE, WrE, Rdk, Wrk) then
-										Okk = false
+									if Sk2 then
+										if StmtDefsAny(Sk2, RegsE) then
+											Okk = false
+										end
+										local Rdk, Wrk = EffOf(Sk2)
+										if not EffCommute(RdE, WrE, Rdk, Wrk) then
+											Okk = false
+										end
 									end
 								end
 							end
@@ -15166,7 +15081,7 @@ function InlineBlock(Block)
 							Call.f = nil
 							Call.a = Args
 							Invalidate(Target)
-							MoveReads(Str, RegA)
+							MoveReads(Str, RegA, UseIdx)
 							local Ia = A1 + 1
 							RunR[Ia] = (RunR[Ia] or 0) - 1
 							if Ia < RLo then
@@ -15176,7 +15091,8 @@ function InlineBlock(Block)
 								RHi = Ia
 							end
 							local Tgt = not IsTerm and Target or nil
-							ctableremove(Status, Index)
+							Status[Index] = false
+							Removed = true
 							Kept = false
 							Changed = true
 							Fused = true
@@ -15194,9 +15110,22 @@ function InlineBlock(Block)
 			end
 		end
 		if Kept then
-			PushStmt(Status[Index])
+			PushStmt(Status[Index], Index)
 		end
 		Index = Index - 1
+	end
+	if Removed then
+		local Write = 0
+		for Read = 1, NS do
+			local Item = Status[Read]
+			if Item then
+				Write = Write + 1
+				Status[Write] = Item
+			end
+		end
+		for Clear = Write + 1, NS do
+			Status[Clear] = nil
+		end
 	end
 	return Changed, LiveDirty, not Redo
 end
@@ -15786,14 +15715,23 @@ local function FoldTables(Cfg)
 	local Changed = false
 	for _, Block in cipairs(LiveBlocks(Cfg)) do
 		local Status = Block.stmts
+		local NS = #Status
+		local Write = 0
 		local Index = 1
-		while Index <= #Status do
+		while Index <= NS do
 			local Str = Status[Index]
+			Write = Write + 1
+			if Write ~= Index then
+				Status[Write] = Str
+			end
 			if Str.k == "def" and Str.e.t == "Table" and not IsRefLive(Str.dst, Str.pc) then
 				local Reg = Str.dst
 				local Tbl = Str.e
+				local Items = Tbl.items
+				local PendingMap = nil
+				local AbsorbedAny = false
 				local Other = Index + 1
-				while Other <= #Status do
+				while Other <= NS do
 					local St = Status[Other]
 					local Absorbed = false
 					if
@@ -15806,29 +15744,52 @@ local function FoldTables(Cfg)
 						local Key = St.key
 						local Filled = false
 						if Tbl.template and Key.t == "K" and Key.kind == "str" then
-							for _, It in cipairs(Tbl.items) do
-								if It.pending and It.k.v == Key.v then
-									It.v = St.v
-									It.pending = false
+							local NItems = #Items
+							if NItems > 8 then
+								if not PendingMap then
+									PendingMap = {}
+									for Pi = 1, NItems do
+										local It = Items[Pi]
+										if It.pending and not PendingMap[It.k.v] then
+											PendingMap[It.k.v] = It
+										end
+									end
+								end
+								local Hit = PendingMap[Key.v]
+								if Hit and Hit.pending then
+									Hit.v = St.v
+									Hit.pending = false
+									PendingMap[Key.v] = nil
 									Filled = true
-									break
+								end
+							else
+								for Pi = 1, NItems do
+									local It = Items[Pi]
+									if It.pending and It.k.v == Key.v then
+										It.v = St.v
+										It.pending = false
+										Filled = true
+										break
+									end
 								end
 							end
 						end
 						if not Filled then
-							Tbl.items[#Tbl.items + 1] = { k = Key, v = St.v }
+							Items[#Items + 1] = { k = Key, v = St.v }
 						end
 						Absorbed = true
 					elseif St.k == "setlist" and St.o.t == "R" and St.o.r == Reg then
+						local Vals = St.vals
 						local Clean = true
-						for _, Value in cipairs(St.vals) do
-							if ReadsReg(Value, Reg) then
+						for Vi = 1, #Vals do
+							if ReadsReg(Vals[Vi], Reg) then
 								Clean = false
+								break
 							end
 						end
 						if Clean then
-							for _, Value in cipairs(St.vals) do
-								Tbl.items[#Tbl.items + 1] = { v = Value }
+							for Vi = 1, #Vals do
+								Items[#Items + 1] = { v = Vals[Vi] }
 							end
 							Absorbed = true
 						end
@@ -15836,13 +15797,22 @@ local function FoldTables(Cfg)
 					if not Absorbed then
 						break
 					end
-					ctableremove(Status, Other)
+					AbsorbedAny = true
+					Other = Other + 1
+				end
+				if AbsorbedAny then
+					Invalidate(Str)
 					Block._clean = false
 					Changed = true
+					Index = Other - 1
 				end
-				Invalidate(Str)
 			end
 			Index = Index + 1
+		end
+		if Write < NS then
+			for Clear = Write + 1, NS do
+				Status[Clear] = nil
+			end
 		end
 	end
 	return Changed
@@ -15891,8 +15861,6 @@ function FinalizeTables(Cfg)
 end
 
 local SimplifyCFG
-local VerifyClean = false
-local VerifySettled = false
 
 function SimplifyCFG(Cfg)
 	RebuildEdges(Cfg)
@@ -15916,41 +15884,11 @@ function SimplifyCFG(Cfg)
 		if LiveStale then
 			ComputeLiveness(Cfg)
 			LiveStale = false
-		elseif VerifySettled then
-			local Live0 = LiveBlocks(Cfg)
-			local Snap = {}
-			for Bi = 1, #Live0 do
-				local Block = Live0[Bi]
-				Snap[Bi] = { Block.loArr, Block.loOff, Block.liArr, Block.liOff, Block.liW }
-			end
-			ComputeLiveness(Cfg)
-			for Bi = 1, #Live0 do
-				local Block, Sp = Live0[Bi], Snap[Bi]
-				local Exit = Block.liW
-				if Sp[5] ~= Exit then
-					error("simplifyCFG: live set width changed")
-				end
-				for Word = 1, Exit do
-					if
-						Sp[1][Sp[2] + Word] ~= Block.loArr[Block.loOff + Word]
-						or Sp[3][Sp[4] + Word] ~= Block.liArr[Block.liOff + Word]
-					then
-						error(
-							"simplifyCFG: skipped liveness recomputation would have changed block "
-								.. ctostring(Block.id)
-						)
-					end
-				end
-			end
 		end
 		local Live = LiveBlocks(Cfg)
 		for Bi = 1, #Live do
 			local Block = Live[Bi]
-			if Block._clean then
-				if VerifyClean and InlineBlock(Block) then
-					error("simplifyCFG: stale clean flag on block " .. ctostring(Block.id))
-				end
-			else
+			if not Block._clean then
 				local Ch, LiveDirty, Settled = InlineBlock(Block)
 				if Ch then
 					Changed = true
@@ -15958,9 +15896,6 @@ function SimplifyCFG(Cfg)
 						LiveStale = true
 					end
 					Block._clean = Settled
-					if VerifySettled and Settled and InlineBlock(Block) then
-						error("simplifyCFG: block " .. ctostring(Block.id) .. " was not settled after an inline pass")
-					end
 				else
 					Block._clean = true
 				end
@@ -18987,6 +18922,13 @@ function ExprStr(Fctx, Expr, MinPrec, Ind2)
 	elseif Tag == "Cmp" then
 		local Op = Expr.op
 		local First, Block = Expr.a, Expr.b
+		if First.t == "K" and Block.t ~= "K" then
+			if Op == "<" then
+				First, Block, Op = Block, First, ">"
+			elseif Op == "<=" then
+				First, Block, Op = Block, First, ">="
+			end
+		end
 		local Str = ExprStr(Fctx, First, Prec.cmp + 1, Ind2)
 			.. " "
 			.. Op
@@ -19032,14 +18974,12 @@ function ExprStr(Fctx, Expr, MinPrec, Ind2)
 				.. " or "
 				.. ExprStr(Fctx, Expr.a, Prec["or"], Ind2)
 		else
-			Str = "("
-				.. ExprStr(Fctx, Expr.c, Prec["and"], Ind2)
-				.. " and {"
+			Str = "if "
+				.. ExprStr(Fctx, Expr.c, 0, Ind2)
+				.. " then "
 				.. ExprStr(Fctx, Expr.a, 0, Ind2)
-				.. "}"
-				.. " or {"
+				.. " else "
 				.. ExprStr(Fctx, Expr.b, 0, Ind2)
-				.. "})[1]"
 		end
 		return WrapIf(MinPrec > 0, Str)
 	elseif Tag == "Vararg" then
@@ -19568,8 +19508,76 @@ local function PrintStmt(Fctx, Str, DeclsHere, Out, Ind, Seq, Idx)
 	end
 end
 
+local function CanDeMorgan(Expr)
+	local Tag = Expr.t
+	if Tag == "Cmp" then
+		return Expr.op == "==" or Expr.op == "~="
+	elseif Tag == "Not" then
+		return true
+	elseif Tag == "And" or Tag == "Or" then
+		return CanDeMorgan(Expr.a) and CanDeMorgan(Expr.b)
+	end
+	return false
+end
+
+local function NegateCond(Expr)
+	local Tag = Expr.t
+	if Tag == "Not" then
+		return Expr.a
+	elseif Tag == "Cmp" then
+		if Expr.op == "==" then
+			return { t = "Cmp", op = "~=", a = Expr.a, b = Expr.b }
+		elseif Expr.op == "~=" then
+			return { t = "Cmp", op = "==", a = Expr.a, b = Expr.b }
+		end
+	elseif Tag == "And" then
+		return { t = "Or", a = NegateCond(Expr.a), b = NegateCond(Expr.b) }
+	elseif Tag == "Or" then
+		return { t = "And", a = NegateCond(Expr.a), b = NegateCond(Expr.b) }
+	end
+	return { t = "Not", a = Expr }
+end
+
+local function SimplifyCond(Expr)
+	local Tag = Expr.t
+	if Tag == "Not" then
+		local Inner = Expr.a
+		local It = Inner.t
+		if It == "Not" then
+			return SimplifyCond(Inner.a)
+		elseif It == "Cmp" and (Inner.op == "==" or Inner.op == "~=") then
+			return NegateCond(Inner)
+		elseif (It == "And" or It == "Or") and CanDeMorgan(Inner) then
+			return NegateCond(Inner)
+		end
+		return Expr
+	elseif Tag == "And" or Tag == "Or" then
+		local Sa = SimplifyCond(Expr.a)
+		local Sb = SimplifyCond(Expr.b)
+		if Sa ~= Expr.a or Sb ~= Expr.b then
+			return { t = Tag, a = Sa, b = Sb }
+		end
+	end
+	return Expr
+end
+
 local function CondStr(Fctx, Item, Ind)
-	return ExprStr(Fctx, Item, 0, Ind)
+	local Simplified = SimplifyCond(Item)
+	return ExprStr(Fctx, Simplified, Simplified.t == "IfElse" and 1 or 0, Ind)
+end
+
+local function IsNilDeclStmt(Seq, ByIdx, Pos)
+	local Node = Seq[Pos]
+	if Node.n == "Stmt" then
+		local Str = Node.s
+		if Str.k == "def" and Str.e.t == "K" and Str.e.kind == "nil" then
+			local Decls = ByIdx and ByIdx[Pos]
+			if Decls and #Decls == 1 and Decls[1] == Str.dvar then
+				return Str.dvar
+			end
+		end
+	end
+	return nil
 end
 
 function PrintSeq(Fctx, Seq, DeclsAt, Out, Ind, IsRoot)
@@ -19578,7 +19586,24 @@ function PrintSeq(Fctx, Seq, DeclsAt, Out, Ind, IsRoot)
 	if IsRoot and NNodes > 0 and Seq[NNodes].n == "Ret" and #Seq[NNodes].vals == 0 then
 		NNodes = NNodes - 1
 	end
-	for Index = 1, NNodes do
+	local Index = 1
+	while Index <= NNodes do
+		local NilVar = IsNilDeclStmt(Seq, ByIdx, Index)
+		if NilVar and Index < NNodes and IsNilDeclStmt(Seq, ByIdx, Index + 1) then
+			local Names = { NameOfVar(Fctx, NilVar) }
+			local NextIdx = Index + 1
+			while NextIdx <= NNodes do
+				local NextVar = IsNilDeclStmt(Seq, ByIdx, NextIdx)
+				if not NextVar then
+					break
+				end
+				Names[#Names + 1] = NameOfVar(Fctx, NextVar)
+				NextIdx = NextIdx + 1
+			end
+			EmitLine(Out, Ind, "local " .. ctableconcat(Names, ", "))
+			Index = NextIdx
+			continue
+		end
 		local Node = Seq[Index]
 		local DeclsHere
 		if ByIdx and ByIdx[Index] then
@@ -19605,12 +19630,13 @@ function PrintSeq(Fctx, Seq, DeclsAt, Out, Ind, IsRoot)
 				for _, Value in cipairs(ByIdx[Index]) do
 					Names[#Names + 1] = NameOfVar(Fctx, Value)
 				end
-				for _, Nm in cipairs(Names) do
-					EmitLine(Out, Ind, "local " .. Nm)
+				if #Names > 0 then
+					EmitLine(Out, Ind, "local " .. ctableconcat(Names, ", "))
 				end
 				DeclsHere = nil
 			else
 				local Str = Node.s
+				local ExtraNames = nil
 				for _, Value in cipairs(ByIdx[Index]) do
 					local Mine = (Str.k == "def" and Str.dvar == Value)
 					if Str.k == "mdef" then
@@ -19625,8 +19651,15 @@ function PrintSeq(Fctx, Seq, DeclsAt, Out, Ind, IsRoot)
 					end
 					if not Mine and DeclsHere[Value] then
 						DeclsHere[Value] = nil
-						EmitLine(Out, Ind, "local " .. NameOfVar(Fctx, Value))
+						if not ExtraNames then
+							ExtraNames = { NameOfVar(Fctx, Value) }
+						else
+							ExtraNames[#ExtraNames + 1] = NameOfVar(Fctx, Value)
+						end
 					end
+				end
+				if ExtraNames then
+					EmitLine(Out, Ind, "local " .. ctableconcat(ExtraNames, ", "))
 				end
 			end
 		end
@@ -19725,6 +19758,7 @@ function PrintSeq(Fctx, Seq, DeclsAt, Out, Ind, IsRoot)
 			PrintSeq(Fctx, Node.body, DeclsAt, Out, Ind + 1, false)
 			EmitLine(Out, Ind, "end")
 		end
+		Index = Index + 1
 	end
 end
 
@@ -19853,6 +19887,142 @@ local function FixEscapingLoopVars(Root)
 	Visit(Root)
 end
 
+local function ConstKeyFor(Expr)
+	if Expr.t ~= "K" then
+		return nil
+	end
+	local Kind = Expr.kind
+	if Kind == "num" then
+		local Val = Expr.v
+		if Val ~= Val then
+			return nil
+		end
+		if Val == 0 and 1 / Val < 0 then
+			return "n:-0"
+		end
+		return "n:" .. ctostring(Val)
+	elseif Kind == "int" then
+		return "i:" .. ctostring(Expr.v)
+	elseif Kind == "str" then
+		return "s:" .. Expr.v
+	elseif Kind == "bool" then
+		return Expr.v and "b:1" or "b:0"
+	elseif Kind == "nil" then
+		return "nil"
+	end
+	return nil
+end
+
+local function DedupReadOnlyConstants(Root)
+	local DedupCount = 0
+	local function Visit(Seq, ParentEnv)
+		local Env = nil
+		local Write = 0
+		local Count = #Seq
+		for Index = 1, Count do
+			local Node = Seq[Index]
+			local Drop = false
+			if Node.n == "Stmt" then
+				local Str = Node.s
+				if Str.k == "def" then
+					local Value = Str.dvar
+					if
+						Value
+						and #Value.defList == 1
+						and not Value.refCaptured
+						and not Value.isParam
+						and not Value.isLoopVar
+						and not Value.entryUndef
+						and not Value.debugName
+					then
+						local Key = ConstKeyFor(Str.e)
+						if Key then
+							local Canon = (Env and Env[Key]) or (ParentEnv and ParentEnv[Key])
+							if Canon then
+								Value.alias = Canon
+								Canon.nuse = Canon.nuse + Value.nuse
+								Value.nuse = 0
+								DedupCount = DedupCount + 1
+								Drop = true
+							else
+								if not Env then
+									Env = ParentEnv and setmetatable({}, { __index = ParentEnv }) or {}
+								end
+								Env[Key] = Value
+							end
+						end
+					end
+				end
+			elseif Node.n == "If" then
+				local ChildEnv = Env or ParentEnv
+				Visit(Node.a, ChildEnv)
+				Visit(Node.b, ChildEnv)
+			elseif Node.body then
+				Visit(Node.body, Env or ParentEnv)
+			end
+			if not Drop then
+				Write = Write + 1
+				if Write ~= Index then
+					Seq[Write] = Node
+				end
+			end
+		end
+		for Clear = Write + 1, Count do
+			Seq[Clear] = nil
+		end
+	end
+	Visit(Root, nil)
+	if DedupCount == 0 then
+		return
+	end
+	local function RewriteExpr(Expr)
+		if Expr.t == "R" then
+			local Value = Expr.var
+			if Value and Value.alias then
+				while Value.alias do
+					Value = Value.alias
+				end
+				Expr.var = Value
+			end
+			return
+		end
+		ForEachChild2(Expr, RewriteExpr)
+	end
+	local function RewriteSeq(Seq)
+		for Index = 1, #Seq do
+			local Node = Seq[Index]
+			local Kind = Node.n
+			if Kind == "Stmt" then
+				ForEachStmtExpr(Node.s, RewriteExpr)
+			elseif Kind == "If" then
+				RewriteExpr(Node.c)
+				RewriteSeq(Node.a)
+				RewriteSeq(Node.b)
+			elseif Kind == "While" or Kind == "Repeat" then
+				RewriteExpr(Node.c)
+				RewriteSeq(Node.body)
+			elseif Kind == "LoopT" or Kind == "DoBlock" or Kind == "Block" then
+				RewriteSeq(Node.body)
+			elseif Kind == "ForN" then
+				for _, Op in cipairs(Node.prep.ops) do
+					RewriteExpr(Op)
+				end
+				RewriteSeq(Node.body)
+			elseif Kind == "ForG" then
+				for _, Expr in cipairs(Node.explist) do
+					RewriteExpr(Expr)
+				end
+				RewriteSeq(Node.body)
+			elseif Kind == "Ret" then
+				for _, Expr in cipairs(Node.vals) do
+					RewriteExpr(Expr)
+				end
+			end
+		end
+	end
+	RewriteSeq(Root)
+end
+
 local function AnalyzeProto(Proto, Data2)
 	local Cfg = Lift(Proto, Data2)
 	Cur.refOpen = Cfg.refOpen
@@ -19877,17 +20047,20 @@ local function AnalyzeProto(Proto, Data2)
 				break
 			end
 		end
-		if not Value.debugName and not Value.isParam then
+	end
+	DedupReadOnlyConstants(Tree)
+	for _, Value in cipairs(Webs2.vars) do
+		if not Value.debugName and not Value.isParam and not Value.alias then
 			local Ds = Value.defStmt
 			if Ds and Ds.e then
 				if Ds.k == "def" then
 					if Ds.e.t == "Closure" and Ds.e.proto and IsIdent(Ds.e.proto.Source or "") then
 						Value.inferredName = Ds.e.proto.Source
 						Value.inferredNameOriginal = true
-					else
+					elseif Value.nuse > 0 or Value.refCaptured then
 						Value.inferredName = InferredNameFor(Ds.e)
 					end
-				elseif Ds.k == "mdef" then
+				elseif Ds.k == "mdef" and (Value.nuse > 0 or Value.refCaptured) then
 					local Func = Ds.e.t == "Call" and Ds.e.f
 					if
 						Func
