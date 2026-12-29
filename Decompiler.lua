@@ -14457,6 +14457,7 @@ local DbgExpr = Debug.DbgExpr
 local Cur = Ir.Cur
 local ExprEffect = Ir.ExprEffect
 local IsRefLive = Ir.IsRefLive
+local IsIdent = Ir.IsIdent
 local OwnEffect = Ir.OwnEffect
 local StmtEffect = Ir.StmtEffect
 local TermDefs = Ir.TermDefs
@@ -15019,15 +15020,17 @@ function InlineBlock(Block)
 								FailedList[FailedN] = Str
 							end
 						else
-							local RdE, WrE = EffOf(Str)
-							if not RdE and not WrE then
-								ctableremove(Status, Index)
-								Kept = false
-								Changed = true
-								LiveDirty = true
-							elseif Expr.t == "Call" or Expr.t == "MCall" then
-								Status[Index] = { k = "call", e = Expr, pc = Str.pc, _rd = nil, _ef = nil }
-								Changed = true
+							if not (Expr.t == "Closure" and Expr.proto ~= nil and IsIdent(Expr.proto.Source or "")) then
+								local RdE, WrE = EffOf(Str)
+								if not RdE and not WrE then
+									ctableremove(Status, Index)
+									Kept = false
+									Changed = true
+									LiveDirty = true
+								elseif Expr.t == "Call" or Expr.t == "MCall" then
+									Status[Index] = { k = "call", e = Expr, pc = Str.pc, _rd = nil, _ef = nil }
+									Changed = true
+								end
 							end
 						end
 					end
@@ -17676,7 +17679,7 @@ local function InlineTails(Seq, Cont)
 end
 
 local function NewFlagVar()
-	return { id = -1, reg = -1, nuse = 2, isFlag = true, defList = {} }
+	return { id = -1, reg = -1, nuse = 2, isFlag = true, inferredName = "flag", defList = {} }
 end
 
 local function FlagAssign(F, Code)
@@ -18405,6 +18408,16 @@ local Prec = {
 
 local Binprec = { ["+"] = 5, ["-"] = 5, ["*"] = 6, ["/"] = 6, ["//"] = 6, ["%"] = 6, ["^"] = 8 }
 local Ind = "    "
+local IndentCache = {}
+
+local function IndentStr(Ind2)
+	local Str = IndentCache[Ind2]
+	if Str == nil then
+		Str = cstringrep(Ind, Ind2)
+		IndentCache[Ind2] = Str
+	end
+	return Str
+end
 
 local function StringConstantValue(Node)
 	if Node and Node.t == "K" and Node.kind == "str" then
@@ -18434,6 +18447,7 @@ end
 
 local CtorResultName = {
 	Vector2 = "vect2",
+	Vector3 = "vect3",
 	Vector3int16 = "vect3i16",
 	Vector2int16 = "vect2i16",
 	CFrame = "cf",
@@ -18446,13 +18460,135 @@ local CtorResultName = {
 	ColorSequence = "colorseq",
 	ColorSequenceKeypoint = "colorseqkp",
 	Color3 = "color3",
+	BrickColor = "brickColor",
+	TweenInfo = "tweenInfo",
+	RaycastParams = "raycastParams",
+	OverlapParams = "overlapParams",
 	PhysicalProperties = "physprops",
 	Faces = "faces",
 	Axes = "axes",
 }
 
-local function InferredNameFor(Expr)
-	if Expr.t == "Idx" then
+local MCallArg1Fallback = {
+	GetService = "service",
+	WaitForChild = "child",
+	FindFirstChild = "child",
+	FindFirstChildOfClass = "child",
+	FindFirstChildWhichIsA = "child",
+	FindFirstAncestor = "ancestor",
+	FindFirstAncestorOfClass = "ancestor",
+	FindFirstAncestorWhichIsA = "ancestor",
+	GetAttribute = "attribute",
+	GetTagged = "tagged",
+}
+
+local MCallDirectName = {
+	Connect = "connection",
+	connect = "connection",
+	Once = "connection",
+	ConnectParallel = "connection",
+	Clone = "clone",
+	LoadAnimation = "animationTrack",
+	GetChildren = "children",
+	GetDescendants = "descendants",
+	GetPlayers = "players",
+	GetPlayingAnimationTracks = "playingTracks",
+	GetPartsInPart = "parts",
+	GetPartBoundsInBox = "parts",
+	GetPartBoundsInRadius = "parts",
+	GetTouchingParts = "touchingParts",
+	GetConnectedParts = "connectedParts",
+	GetBoundingBox = "boundingBox",
+	GetExtentsSize = "extentsSize",
+	GetScale = "scale",
+	GetPivot = "pivot",
+	GetPrimaryPartCFrame = "primaryCFrame",
+	GetFullName = "fullName",
+	GetAttributes = "attributes",
+	GetTags = "tags",
+	GetMouse = "mouse",
+	GetState = "state",
+	GetVelocityAtPosition = "velocity",
+	GetAsync = "response",
+	PostAsync = "response",
+	RequestAsync = "response",
+	JSONDecode = "decoded",
+	JSONEncode = "encoded",
+	Raycast = "raycastResult",
+	Blockcast = "raycastResult",
+	Spherecast = "raycastResult",
+	Shapecast = "raycastResult",
+	IsUserFeatureEnabled = "featureEnabled",
+	IsDescendantOf = "isDescendant",
+	IsAncestorOf = "isAncestor",
+	GetPlayerFromCharacter = "player",
+	GetCharacterAppearanceAsync = "appearance",
+	Wait = "result",
+	wait = "result",
+}
+
+local LibCallTypeName = {
+	math = "number",
+	bit32 = "number",
+	string = "string",
+	table = "table",
+	buffer = "buffer",
+}
+
+local GlobalCallTypeName = {
+	tonumber = "number",
+	tostring = "string",
+	typeof = "typeName",
+	type = "typeName",
+	tick = "number",
+	time = "number",
+	elapsedTime = "number",
+}
+
+local MCallDerivedCache = {}
+
+local function DeriveMCallMethodName(Method)
+	local Cached = MCallDerivedCache[Method]
+	if Cached ~= nil then
+		return Cached or nil
+	end
+	local Derived = false
+	local Len = #Method
+	if Len > 3 and cstringsub(Method, 1, 3) == "Get" then
+		local B4 = cstringbyte(Method, 4)
+		if B4 and B4 >= 65 and B4 <= 90 then
+			local Rest = cstringlower(cstringsub(Method, 4, 4)) .. cstringsub(Method, 5)
+			if #Rest <= 24 and IsIdent(Rest) then
+				Derived = Rest
+			end
+		end
+	elseif Len > 2 and cstringsub(Method, 1, 2) == "Is" then
+		local B3 = cstringbyte(Method, 3)
+		if B3 and B3 >= 65 and B3 <= 90 then
+			local Rest = "is" .. cstringsub(Method, 3)
+			if #Rest <= 24 and IsIdent(Rest) then
+				Derived = Rest
+			end
+		end
+	elseif Len > 3 and cstringsub(Method, 1, 3) == "Has" then
+		local B4 = cstringbyte(Method, 4)
+		if B4 and B4 >= 65 and B4 <= 90 then
+			local Rest = "has" .. cstringsub(Method, 4)
+			if #Rest <= 24 and IsIdent(Rest) then
+				Derived = Rest
+			end
+		end
+	end
+	MCallDerivedCache[Method] = Derived
+	return Derived or nil
+end
+
+local function InferredNameFor(Expr, Depth)
+	if not Expr then
+		return nil
+	end
+	local Tag = Expr.t
+	if Tag == "Idx" then
 		local Name = StringConstantValue(Expr.k)
 		if Name and IsIdent(Name) then
 			if Name == "new" and Expr.o and Expr.o.t == "G" then
@@ -18463,48 +18599,137 @@ local function InferredNameFor(Expr)
 			end
 			return Name
 		end
-	elseif Expr.t == "MCall" and (Expr.n == "GetService" or Expr.n == "WaitForChild" or Expr.n == "FindFirstChild") then
-		local Name = Expr.a[1] and StringConstantValue(Expr.a[1])
-		if Name and IsIdent(Name) then
-			return Name
+		return "item"
+	elseif Tag == "MCall" then
+		local Method = Expr.n
+		local Arg1Fallback = MCallArg1Fallback[Method]
+		if Arg1Fallback then
+			local Arg1 = Expr.a[1] and StringConstantValue(Expr.a[1])
+			if Arg1 and #Arg1 <= 32 and IsIdent(Arg1) then
+				return Arg1
+			end
+			return Arg1Fallback
+		elseif Method == "GetPropertyChangedSignal" or Method == "GetAttributeChangedSignal" then
+			local Arg1 = Expr.a[1] and StringConstantValue(Expr.a[1])
+			if Arg1 and #Arg1 <= 24 and IsIdent(Arg1) then
+				return Arg1 .. "Changed"
+			end
+			return "signal"
+		elseif Method == "IsA" then
+			local Arg1 = Expr.a[1] and StringConstantValue(Expr.a[1])
+			if Arg1 and #Arg1 <= 24 and IsIdent(Arg1) then
+				return "is" .. Arg1
+			end
+			return "isA"
+		elseif Method == "HasTag" then
+			local Arg1 = Expr.a[1] and StringConstantValue(Expr.a[1])
+			if Arg1 and #Arg1 <= 24 and IsIdent(Arg1) then
+				return "has" .. Arg1
+			end
+			return "hasTag"
+		elseif Method == "Create" then
+			local Obj = Expr.o
+			if Obj and Obj.t == "MCall" and Obj.n == "GetService" and StringConstantValue(Obj.a[1]) == "TweenService" then
+				return "tween"
+			end
+			return "created"
 		end
-	elseif Expr.t == "Call" then
+		local Direct = MCallDirectName[Method]
+		if Direct then
+			return Direct
+		end
+		local Derived = DeriveMCallMethodName(Method)
+		if Derived then
+			return Derived
+		end
+		return "result"
+	elseif Tag == "Call" then
 		local Func = Expr.f
-		if
-			Func
-			and Func.t == "Idx"
-			and Func.o
-			and Func.o.t == "G"
-			and Func.o.name == "Instance"
-			and StringConstantValue(Func.k) == "new"
-		then
-			local Name = Expr.a[1] and StringConstantValue(Expr.a[1])
-			if Name and IsIdent(Name) then
-				return Name
-			end
-		elseif
-			Func
-			and Func.t == "Idx"
-			and Func.o
-			and Func.o.t == "G"
-			and StringConstantValue(Func.k) == "new"
-			and CtorResultName[Func.o.name]
-		then
-			return CtorResultName[Func.o.name]
-		elseif Func and Func.t == "G" and Func.name == "require" and #Expr.a == 1 then
-			local Arg = Expr.a[1]
-			if Arg and Arg.t == "MCall" and (Arg.n == "WaitForChild" or Arg.n == "FindFirstChild") then
-				local Name = Arg.a[1] and StringConstantValue(Arg.a[1])
+		if Func and Func.t == "Idx" and Func.o and Func.o.t == "G" then
+			local LibName = Func.o.name
+			local FieldName = StringConstantValue(Func.k)
+			if LibName == "Instance" and FieldName == "new" then
+				local Name = Expr.a[1] and StringConstantValue(Expr.a[1])
 				if Name and IsIdent(Name) then
 					return Name
 				end
-			elseif Arg and Arg.t == "Idx" then
-				local Name = StringConstantValue(Arg.k)
-				if Name and IsIdent(Name) then
-					return Name
+			elseif FieldName == "new" and CtorResultName[LibName] then
+				return CtorResultName[LibName]
+			elseif LibCallTypeName[LibName] then
+				return LibCallTypeName[LibName]
+			end
+		elseif Func and Func.t == "G" then
+			local GName = Func.name
+			if GName == "require" and #Expr.a == 1 then
+				local Arg = Expr.a[1]
+				if Arg and Arg.t == "MCall" and (Arg.n == "WaitForChild" or Arg.n == "FindFirstChild") then
+					local Name = Arg.a[1] and StringConstantValue(Arg.a[1])
+					if Name and IsIdent(Name) then
+						return Name
+					end
+				elseif Arg and Arg.t == "Idx" then
+					local Name = StringConstantValue(Arg.k)
+					if Name and IsIdent(Name) then
+						return Name
+					end
+				end
+			elseif GlobalCallTypeName[GName] then
+				return GlobalCallTypeName[GName]
+			elseif #GName > 3 and cstringsub(GName, 1, 3) == "get" then
+				local B4 = cstringbyte(GName, 4)
+				if B4 and B4 >= 65 and B4 <= 90 then
+					local Rest = cstringlower(cstringsub(GName, 4, 4)) .. cstringsub(GName, 5)
+					if #Rest <= 24 and IsIdent(Rest) then
+						return Rest
+					end
 				end
 			end
 		end
+		return "result"
+	elseif Tag == "Table" then
+		return "table"
+	elseif Tag == "K" then
+		local Kind = Expr.kind
+		if Kind == "str" then
+			local Val = Expr.v
+			if ctype(Val) == "string" and #Val > 0 and #Val <= 10 and IsIdent(Val) then
+				return Val
+			end
+			return "string"
+		elseif Kind == "num" or Kind == "int" then
+			return "number"
+		elseif Kind == "bool" then
+			return "boolean"
+		elseif Kind == "vec" then
+			return "vector"
+		elseif Kind == "nil" then
+			return "value"
+		end
+	elseif Tag == "Bin" or Tag == "Neg" then
+		return "number"
+	elseif Tag == "Len" then
+		return "length"
+	elseif Tag == "Cmp" or Tag == "Not" then
+		return "boolean"
+	elseif Tag == "Concat" then
+		return "string"
+	elseif Tag == "Closure" then
+		return "func"
+	elseif (Tag == "And" or Tag == "Or") and (Depth or 0) < 3 then
+		return InferredNameFor(Expr.b, (Depth or 0) + 1) or InferredNameFor(Expr.a, (Depth or 0) + 1)
+	elseif Tag == "IfElse" and (Depth or 0) < 3 then
+		local A = InferredNameFor(Expr.a, (Depth or 0) + 1)
+		local B = InferredNameFor(Expr.b, (Depth or 0) + 1)
+		if A == B then
+			return A
+		end
+		if A and A ~= "value" then
+			return A
+		end
+		if B and B ~= "value" then
+			return B
+		end
+		return "value"
 	end
 	return nil
 end
@@ -18519,23 +18744,33 @@ end
 local function NewFuncCtx(Script, Proto, ParentCtx, UpvarObjs)
 	local Used = {}
 	setmetatable(Used, { __index = ParentCtx and ParentCtx.used or nil })
-	return { script = Script, proto = Proto, used = Used, upvals = UpvarObjs or {}, parent = ParentCtx }
+	return {
+		script = Script,
+		proto = Proto,
+		used = Used,
+		nextSuffix = {},
+		upvals = UpvarObjs or {},
+		parent = ParentCtx,
+	}
 end
 
 local function UniqueName(Fctx, Base, PreserveOriginal)
-	local Name = Base
-	local Count = 1
-	while
-		Fctx.used[Name]
-		or Keywords2[Name]
-		or Fctx.script.globals[Name]
-		or (not PreserveOriginal and Fctx.script.reserved[Name])
-	do
-		Name = Base .. Count
-		Count = Count + 1
-		PreserveOriginal = false
+	local Used = Fctx.used
+	local Globals = Fctx.script.globals
+	local Reserved = Fctx.script.reserved
+	if not (Used[Base] or Keywords2[Base] or Globals[Base] or (not PreserveOriginal and Reserved[Base])) then
+		Used[Base] = true
+		return Base
 	end
-	Fctx.used[Name] = true
+	local NextSuffix = Fctx.nextSuffix
+	local Count = NextSuffix[Base] or ((Used[Base] and not Keywords2[Base] and not Globals[Base]) and 2 or 1)
+	local Name = Base .. Count
+	while Used[Name] or Keywords2[Name] or Globals[Name] or Reserved[Name] do
+		Count = Count + 1
+		Name = Base .. Count
+	end
+	NextSuffix[Base] = Count + 1
+	Used[Name] = true
 	return Name
 end
 
@@ -18548,23 +18783,39 @@ local function AssignName(Fctx, Value, Prefix)
 		and not Value.isParam
 		and not Value.refCaptured
 		and not Value.debugName
-		and not Value.inferredName
+		and not Value.inferredNameOriginal
 	then
 		Value.name = "_"
 		return Value.name
 	end
 	local Base = Value.debugName
-	local PreserveOriginal = (Base and IsIdent(Base))
-		or (Value.inferredNameOriginal and Value.inferredName and IsIdent(Value.inferredName))
-		or false
-	if not PreserveOriginal then
+	local PreserveOriginal = false
+	if Base and IsIdent(Base) then
+		PreserveOriginal = true
+	elseif Value.inferredName and IsIdent(Value.inferredName) then
 		Base = Value.inferredName
+		PreserveOriginal = Value.inferredNameOriginal == true
+	else
+		Base = nil
 	end
-	if not (Base and IsIdent(Base)) then
-		repeat
-			Fctx.script.counter = Fctx.script.counter + 1
-			Base = Prefix .. Fctx.script.counter
-		until not (Fctx.used[Base] or Fctx.script.globals[Base] or Keywords2[Base] or Fctx.script.reserved[Base])
+	if not Base then
+		if Prefix == "p" then
+			local NextSuffix = Fctx.nextSuffix
+			local Count = NextSuffix.p or 1
+			local Used = Fctx.used
+			local Globals = Fctx.script.globals
+			local Reserved = Fctx.script.reserved
+			local Name = "p" .. Count
+			while Used[Name] or Globals[Name] or Keywords2[Name] or Reserved[Name] do
+				Count = Count + 1
+				Name = "p" .. Count
+			end
+			NextSuffix.p = Count + 1
+			Used[Name] = true
+			Value.name = Name
+			return Name
+		end
+		Base = Prefix == "v" and "value" or Prefix
 		PreserveOriginal = false
 	end
 	Value.name = UniqueName(Fctx, Base, PreserveOriginal)
@@ -18823,8 +19074,8 @@ function ExprStr(Fctx, Expr, MinPrec, Ind2)
 		if not Multi and #One <= 100 then
 			return One
 		end
-		local Pad = cstringrep(Ind, Ind2 + 1)
-		return "{\n" .. Pad .. ctableconcat(Items, ",\n" .. Pad) .. ",\n" .. cstringrep(Ind, Ind2) .. "}"
+		local Pad = IndentStr(Ind2 + 1)
+		return "{\n" .. Pad .. ctableconcat(Items, ",\n" .. Pad) .. ",\n" .. IndentStr(Ind2) .. "}"
 	elseif Tag == "Closure" then
 		return PrintFunctionBody(Fctx, Expr, Ind2)
 	elseif Tag == "Unsup" then
@@ -19156,18 +19407,6 @@ local function ExprReferencesVar(Expr, Var)
 	return Found
 end
 
-local IndentStr
-local IndentCache = {}
-
-function IndentStr(Ind2)
-	local Str = IndentCache[Ind2]
-	if Str == nil then
-		Str = cstringrep(Ind, Ind2)
-		IndentCache[Ind2] = Str
-	end
-	return Str
-end
-
 local Openers = { ["then"] = true, ["do"] = true, ["else"] = true, ["repeat"] = true }
 
 local function EmitLine(Out, Ind, Text)
@@ -19439,7 +19678,7 @@ function PrintSeq(Fctx, Seq, DeclsAt, Out, Ind, IsRoot)
 		elseif Count == "ForN" then
 			local Ops = Node.prep.ops
 			local Value = Node.prep.var
-			local Name = AssignName(Fctx, Value, "v")
+			local Name = AssignName(Fctx, Value, "i")
 			local Head = "for "
 				.. Name
 				.. " = "
@@ -19456,7 +19695,7 @@ function PrintSeq(Fctx, Seq, DeclsAt, Out, Ind, IsRoot)
 		elseif Count == "ForG" then
 			local Names = {}
 			for Tail, Value in cipairs(Node.c.vars) do
-				Names[Tail] = AssignName(Fctx, Value, "v")
+				Names[Tail] = AssignName(Fctx, Value, Tail == 1 and "key" or "value")
 			end
 			local Lst = {}
 			for Tail, Expr in cipairs(Node.explist) do
@@ -19638,14 +19877,30 @@ local function AnalyzeProto(Proto, Data2)
 				break
 			end
 		end
-		if not Value.debugName and #Value.defList == 1 and Value.defStmt and Value.defStmt.e then
-			Value.inferredName = InferredNameFor(Value.defStmt.e)
-		end
-		if not Value.debugName and not Value.inferredName then
+		if not Value.debugName and not Value.isParam then
 			local Ds = Value.defStmt
-			if Ds and Ds.e and Ds.e.t == "Closure" and Ds.e.proto and IsIdent(Ds.e.proto.Source or "") then
-				Value.inferredName = Ds.e.proto.Source
-				Value.inferredNameOriginal = true
+			if Ds and Ds.e then
+				if Ds.k == "def" then
+					if Ds.e.t == "Closure" and Ds.e.proto and IsIdent(Ds.e.proto.Source or "") then
+						Value.inferredName = Ds.e.proto.Source
+						Value.inferredNameOriginal = true
+					else
+						Value.inferredName = InferredNameFor(Ds.e)
+					end
+				elseif Ds.k == "mdef" then
+					local Func = Ds.e.t == "Call" and Ds.e.f
+					if
+						Func
+						and Func.t == "G"
+						and (Func.name == "pcall" or Func.name == "xpcall")
+						and Ds.dvars
+						and Ds.dvars[1] == Value
+					then
+						Value.inferredName = "success"
+					else
+						Value.inferredName = "result"
+					end
+				end
 			end
 		end
 	end
